@@ -6,3 +6,6 @@ prefect
 black
 flake8
 bandit
+fastapi
+uvicorn
+httpx

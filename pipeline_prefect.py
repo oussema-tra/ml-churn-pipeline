@@ -5,6 +5,7 @@ Usage :
     python pipeline_prefect.py --flow train        (alias : entrainement)
     python pipeline_prefect.py --flow evaluate
     python pipeline_prefect.py --flow code
+    python pipeline_prefect.py --flow api
     python pipeline_prefect.py --flow all --repo-url <URL_GIT>
 """
 
@@ -17,7 +18,7 @@ from prefect import flow, task
 import main as ml
 
 # Seuls ces fichiers sont analysés (qualité / sécurité) pour rester rapide
-FILES = ["model_pipeline.py", "main.py", "pipeline_prefect.py"]
+FILES = ["model_pipeline.py", "main.py", "app.py", "pipeline_prefect.py"]
 DATA = "Churn_Modelling.csv"
 MODEL = "classifier.joblib"
 
@@ -62,7 +63,7 @@ def check_security():
 @task(name="Tests unitaires (pytest)")
 def run_unit_tests():
     """Exécute les tests unitaires."""
-    _run([sys.executable, "-m", "pytest", "-q", "test_pipeline.py"])
+    _run([sys.executable, "-m", "pytest", "-q", "test_pipeline.py", "test_api.py"])
 
 
 # ----------------------------- Tasks : ML -------------------------------
@@ -96,6 +97,12 @@ def predict_task(model):
     return ml.run_predict(model)
 
 
+@task(name="Lancer l'API FastAPI")
+def start_api(host="0.0.0.0", port=8000):  # nosec B104
+    """Démarre l'API avec uvicorn (bloquant, Ctrl+C pour arrêter)."""
+    _run([sys.executable, "-m", "uvicorn", "app:app", "--host", host, "--port", str(port)])
+
+
 # ------------------------------- Flows ----------------------------------
 @flow(name="code")
 def code_flow():
@@ -124,6 +131,12 @@ def evaluate_flow():
     predict_task(model)
 
 
+@flow(name="api")
+def api_flow():
+    """Lance l'API REST de prédiction."""
+    start_api()
+
+
 @flow(name="all")
 def all_flow(repo_url=None):
     """Pipeline complet : (clone) -> code -> prepare -> train -> save -> evaluate."""
@@ -141,7 +154,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Pipeline Prefect - Churn")
     parser.add_argument(
         "--flow",
-        choices=["all", "train", "entrainement", "evaluate", "code"],
+        choices=["all", "train", "entrainement", "evaluate", "code", "api"],
         default="all",
     )
     parser.add_argument("--repo-url", default=None, help="URL git à cloner (flow all)")
@@ -153,5 +166,7 @@ if __name__ == "__main__":
         train_flow()
     elif args.flow == "evaluate":
         evaluate_flow()
+    elif args.flow == "api":
+        api_flow()
     else:
         code_flow()
