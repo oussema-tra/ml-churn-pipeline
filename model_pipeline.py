@@ -3,13 +3,37 @@
 import os
 
 import joblib
+import mlflow
+import mlflow.sklearn
 import pandas as pd
+from mlflow.models import infer_signature
 from sklearn.ensemble import RandomForestClassifier
-from sklearn.metrics import accuracy_score, classification_report, confusion_matrix
+from sklearn.metrics import (
+    accuracy_score,
+    classification_report,
+    confusion_matrix,
+    f1_score,
+    precision_score,
+    recall_score,
+)
 from sklearn.model_selection import train_test_split
 
 DROP_COLUMNS = ["RowNumber", "CustomerId", "Surname", "Geography"]
 TARGET = "Exited"
+
+# ---------------------------------------------------------------------------
+# Configuration MLflow
+# ---------------------------------------------------------------------------
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+MLFLOW_TRACKING_URI = os.getenv("MLFLOW_TRACKING_URI", "http://localhost:5000")
+EXPERIMENT_NAME = "churn_prediction"
+REGISTERED_MODEL_NAME = "churn_random_forest"
+
+
+def setup_mlflow(tracking_uri=MLFLOW_TRACKING_URI, experiment_name=EXPERIMENT_NAME):
+    """Configure MLflow (base SQLite du projet + expérience dédiée)."""
+    mlflow.set_tracking_uri(tracking_uri)
+    mlflow.set_experiment(experiment_name)
 
 
 def prepare_data(csv_path="Churn_Modelling.csv", test_size=0.2, random_state=1):
@@ -48,11 +72,13 @@ def prepare_data(csv_path="Churn_Modelling.csv", test_size=0.2, random_state=1):
     return train_test_split(x, y, test_size=test_size, random_state=random_state)
 
 
-def train_model(x_train, y_train, n_estimators=100, random_state=42):
+def train_model(x_train, y_train, n_estimators=100, random_state=42, max_depth=None):
     """Entraîne un RandomForestClassifier et le retourne."""
     if len(x_train) == 0 or len(x_train) != len(y_train):
         raise ValueError("x_train et y_train doivent être non vides et de même taille.")
-    model = RandomForestClassifier(n_estimators=n_estimators, random_state=random_state)
+    model = RandomForestClassifier(
+        n_estimators=n_estimators, max_depth=max_depth, random_state=random_state
+    )
     model.fit(x_train, y_train)
     return model
 
@@ -73,6 +99,82 @@ def evaluate_model(model, x_test, y_test):
     print("Matrice de confusion :")
     print(confusion_matrix(y_test, y_pred))
     return accuracy
+
+
+def compute_metrics(model, x_test, y_test):
+    """Calcule les métriques de classification à enregistrer dans MLflow."""
+    y_pred = model.predict(x_test)
+    return {
+        "accuracy": accuracy_score(y_test, y_pred),
+        "precision": precision_score(y_test, y_pred, zero_division=0),
+        "recall": recall_score(y_test, y_pred, zero_division=0),
+        "f1_score": f1_score(y_test, y_pred, zero_division=0),
+    }
+
+
+def train_and_log_model(
+    x_train,
+    x_test,
+    y_train,
+    y_test,
+    n_estimators=100,
+    max_depth=None,
+    random_state=42,
+    model_path="classifier.joblib",
+    run_name=None,
+):
+    """Entraîne, évalue et enregistre le modèle dans MLflow.
+
+    Enregistre : hyperparamètres (log_param), métriques (log_metric),
+    modèle (mlflow.sklearn.log_model) et artefacts (log_artifact).
+
+    Returns:
+        tuple: (model, metrics, run_id)
+    """
+    setup_mlflow()
+    run_name = run_name or f"rf_n{n_estimators}_d{max_depth}"
+
+    with mlflow.start_run(run_name=run_name) as run:
+        # 1. Hyperparamètres
+        mlflow.log_param("model_type", "RandomForestClassifier")
+        mlflow.log_param("n_estimators", n_estimators)
+        mlflow.log_param("max_depth", max_depth)
+        mlflow.log_param("random_state", random_state)
+        mlflow.log_param("train_size", len(x_train))
+        mlflow.log_param("test_size", len(x_test))
+
+        # 2. Entraînement + évaluation
+        model = train_model(
+            x_train, y_train,
+            n_estimators=n_estimators, max_depth=max_depth, random_state=random_state,
+        )
+        evaluate_model(model, x_test, y_test)
+        metrics = compute_metrics(model, x_test, y_test)
+
+        # 3. Métriques
+        for name, value in metrics.items():
+            mlflow.log_metric(name, value)
+
+        # 4. Modèle (avec signature et exemple d'entrée)
+        y_pred = model.predict(x_test)
+        signature = infer_signature(x_test, y_pred)
+        mlflow.sklearn.log_model(
+            model,
+            name="model",
+            signature=signature,
+            input_example=x_test.head(5),
+            registered_model_name=REGISTERED_MODEL_NAME,
+            skops_trusted_types=["sklearn.tree._tree.Tree"],
+        )
+
+        # 5. Artefacts supplémentaires
+        save_model(model, model_path)
+        mlflow.log_artifact(model_path)
+        mlflow.log_text(classification_report(y_test, y_pred), "classification_report.txt")
+        mlflow.log_text(str(confusion_matrix(y_test, y_pred)), "confusion_matrix.txt")
+
+        print(f"Run MLflow terminé : {run.info.run_id}")
+        return model, metrics, run.info.run_id
 
 
 def save_model(model, path="classifier.joblib"):

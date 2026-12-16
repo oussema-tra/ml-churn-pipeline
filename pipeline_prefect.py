@@ -1,8 +1,10 @@
-"""Atelier 3 : pipeline ML orchestré avec Prefect.
+"""Ateliers 3 et 5 : pipeline ML orchestré avec Prefect et suivi avec MLflow (Docker).
 
 Usage :
     python pipeline_prefect.py --flow all
     python pipeline_prefect.py --flow train        (alias : entrainement)
+    python pipeline_prefect.py --flow train --n-estimators 200 --max-depth 10
+    python pipeline_prefect.py --flow experiments  (plusieurs runs MLflow à comparer)
     python pipeline_prefect.py --flow evaluate
     python pipeline_prefect.py --flow code
     python pipeline_prefect.py --flow api
@@ -13,20 +15,35 @@ import argparse
 import subprocess  # nosec B404
 import sys
 
+import mlflow
 from prefect import flow, task
 
 import main as ml
+from model_pipeline import setup_mlflow, train_and_log_model
 
 # Seuls ces fichiers sont analysés (qualité / sécurité) pour rester rapide
 FILES = ["model_pipeline.py", "main.py", "app.py", "pipeline_prefect.py"]
 DATA = "Churn_Modelling.csv"
 MODEL = "classifier.joblib"
 
+# Configurations testées par le flow "experiments"
+EXPERIMENTS = [
+    {"n_estimators": 50, "max_depth": 5},
+    {"n_estimators": 100, "max_depth": 10},
+    {"n_estimators": 200, "max_depth": None},
+]
+
 
 def _run(cmd):
     """Exécute une commande shell (liste) et lève une erreur si elle échoue."""
     print("$", " ".join(cmd))
     subprocess.run(cmd, check=True)  # nosec B603
+
+
+def _step_run(name):
+    """Ouvre un run MLflow pour une étape du pipeline."""
+    setup_mlflow()
+    return mlflow.start_run(run_name=name)
 
 
 # ----------------------------- Tasks : code -----------------------------
@@ -69,27 +86,57 @@ def run_unit_tests():
 # ----------------------------- Tasks : ML -------------------------------
 @task(name="Préparation des données")
 def prepare_task():
-    return ml.run_prepare(DATA)
+    """Prépare les données et enregistre un run MLflow Data_Preparation."""
+    with _step_run("Data_Preparation"):
+        data = ml.run_prepare(DATA)
+        mlflow.log_param("data_file", DATA)
+        mlflow.log_metric("n_train", len(data[0]))
+        mlflow.log_metric("n_test", len(data[1]))
+    return data
 
 
-@task(name="Entraînement du modèle")
-def train_task(x_train, y_train):
-    return ml.run_train(x_train, y_train)
+@task(name="Entraînement + suivi MLflow")
+def train_mlflow_task(x_train, x_test, y_train, y_test, n_estimators=100, max_depth=None):
+    """Entraîne le modèle, l'enregistre dans MLflow et le sauvegarde (joblib)."""
+    model, metrics, run_id = train_and_log_model(
+        x_train,
+        x_test,
+        y_train,
+        y_test,
+        n_estimators=n_estimators,
+        max_depth=max_depth,
+        model_path=MODEL,
+    )
+    print(f"Run MLflow {run_id} : {metrics}")
+    return model
 
 
 @task(name="Sauvegarde du modèle")
 def save_task(model):
-    ml.run_save(model, MODEL)
+    """Sauvegarde le modèle et enregistre un run MLflow Model_Saving."""
+    with _step_run("Model_Saving"):
+        ml.run_save(model, MODEL)
+        mlflow.log_param("model_path", MODEL)
+        mlflow.log_artifact(MODEL)
 
 
 @task(name="Chargement du modèle")
 def load_task():
-    return ml.run_load(MODEL)
+    """Charge le modèle et enregistre un run MLflow Model_Loading."""
+    with _step_run("Model_Loading"):
+        model = ml.run_load(MODEL)
+        mlflow.log_param("model_path", MODEL)
+    return model
 
 
 @task(name="Évaluation du modèle")
 def evaluate_task(model, x_test, y_test):
-    return ml.run_evaluate(model, x_test, y_test)
+    """Évalue le modèle et enregistre un run MLflow Model_Evaluation."""
+    with _step_run("Model_Evaluation"):
+        acc = ml.run_evaluate(model, x_test, y_test)
+        if isinstance(acc, (int, float)):
+            mlflow.log_metric("accuracy", acc)
+    return acc
 
 
 @task(name="Prédiction")
@@ -115,11 +162,19 @@ def code_flow():
 
 
 @flow(name="train")
-def train_flow():
-    """Préparation des données + entraînement + sauvegarde."""
+def train_flow(n_estimators=100, max_depth=None):
+    """Préparation des données + entraînement suivi par MLflow + sauvegarde."""
     x_train, x_test, y_train, y_test = prepare_task()
-    model = train_task(x_train, y_train)
+    model = train_mlflow_task(x_train, x_test, y_train, y_test, n_estimators, max_depth)
     save_task(model)
+
+
+@flow(name="experiments")
+def experiments_flow():
+    """Lance plusieurs entraînements pour les comparer dans l'interface MLflow."""
+    x_train, x_test, y_train, y_test = prepare_task()
+    for params in EXPERIMENTS:
+        train_mlflow_task(x_train, x_test, y_train, y_test, **params)
 
 
 @flow(name="evaluate")
@@ -138,13 +193,13 @@ def api_flow():
 
 
 @flow(name="all")
-def all_flow(repo_url=None):
-    """Pipeline complet : (clone) -> code -> prepare -> train -> save -> evaluate."""
+def all_flow(repo_url=None, n_estimators=100, max_depth=None):
+    """Pipeline complet : (clone) -> code -> prepare -> train (MLflow) -> save -> evaluate."""
     if repo_url:
         clone_repo(repo_url)
     code_flow()
     x_train, x_test, y_train, y_test = prepare_task()
-    model = train_task(x_train, y_train)
+    model = train_mlflow_task(x_train, x_test, y_train, y_test, n_estimators, max_depth)
     save_task(model)
     evaluate_task(model, x_test, y_test)
     predict_task(model)
@@ -154,16 +209,20 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Pipeline Prefect - Churn")
     parser.add_argument(
         "--flow",
-        choices=["all", "train", "entrainement", "evaluate", "code", "api"],
+        choices=["all", "train", "entrainement", "experiments", "evaluate", "code", "api"],
         default="all",
     )
     parser.add_argument("--repo-url", default=None, help="URL git à cloner (flow all)")
+    parser.add_argument("--n-estimators", type=int, default=100)
+    parser.add_argument("--max-depth", type=int, default=None)
     args = parser.parse_args()
 
     if args.flow == "all":
-        all_flow(args.repo_url)
+        all_flow(args.repo_url, args.n_estimators, args.max_depth)
     elif args.flow in ("train", "entrainement"):
-        train_flow()
+        train_flow(args.n_estimators, args.max_depth)
+    elif args.flow == "experiments":
+        experiments_flow()
     elif args.flow == "evaluate":
         evaluate_flow()
     elif args.flow == "api":
